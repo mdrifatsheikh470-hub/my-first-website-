@@ -653,6 +653,98 @@ def home():
     """
 
     return page("Home", content)
+    # ---------------- LOGIN: PUBLIC ----------------
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if "user_id" in session:
+        return redirect(url_for("dashboard"))
+
+    error = ""
+    created = request.args.get("created") == "1"
+
+    # Only allow known internal endpoint names.
+    next_page = request.args.get("next", "dashboard")
+    if next_page not in ("dashboard", "home"):
+        next_page = "dashboard"
+
+    if request.method == "POST":
+        verify_csrf()
+
+        username = request.form.get("username", "").strip()
+        password = request.form.get("password", "")
+
+        with get_db() as db:
+            user = db.execute(
+                """
+                SELECT id, username, password_hash
+                FROM users
+                WHERE username = ?
+                """,
+                (username,)
+            ).fetchone()
+
+        if user and check_password_hash(user["password_hash"], password):
+            session.clear()
+            session["user_id"] = user["id"]
+            session["username"] = user["username"]
+            session["csrf_token"] = secrets.token_urlsafe(32)
+
+            return redirect(url_for(next_page))
+
+        error = "Incorrect username or password."
+
+    content = """
+    <h1>Login</h1>
+    <p class="center muted">Welcome back to MD Rifat Sheikh's website.</p>
+
+    {% if created %}
+        <div class="notice success">
+            Account created successfully. Please log in.
+        </div>
+    {% endif %}
+
+    {% if error %}
+        <div class="notice error">{{ error }}</div>
+    {% endif %}
+
+    <form method="POST" action="/login">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="next" value="{{ next_page }}">
+
+        <label for="login-username">Username</label>
+        <input
+            id="login-username"
+            name="username"
+            autocomplete="username"
+            maxlength="30"
+            required
+        >
+
+        <label for="login-password">Password</label>
+        <input
+            id="login-password"
+            name="password"
+            type="password"
+            autocomplete="current-password"
+            required
+        >
+
+        <button type="submit">Login</button>
+    </form>
+
+    <p class="center">
+        Don't have an account? <a href="/signup">Sign Up</a>
+    </p>
+    """
+
+    return page(
+        "Login",
+        content,
+        error=error,
+        created=created,
+        next_page=next_page
+    )
 
 
 # ---------------- SIGN UP: PUBLIC ----------------
