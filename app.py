@@ -14,10 +14,11 @@ from flask import (
     render_template_string, abort
 )
 from werkzeug.security import generate_password_hash, check_password_hash
+from markupsafe import escape
 
 app = Flask(__name__)
 
-# Environment settings
+# Render Environment Variables
 app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
 DB_PATH = os.environ.get("DB_PATH", "users.db")
 EMAIL_TO = "mdrifatsheikh470@gmail.com"
@@ -34,6 +35,7 @@ app.config.update(
 def get_db():
     path = Path(DB_PATH)
     path.parent.mkdir(parents=True, exist_ok=True)
+
     db = sqlite3.connect(str(path), timeout=15)
     db.row_factory = sqlite3.Row
     return db
@@ -47,6 +49,33 @@ def init_db():
                 username TEXT NOT NULL COLLATE NOCASE UNIQUE,
                 password_hash TEXT NOT NULL,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS notifications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                message TEXT NOT NULL,
+                created_by TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS notification_reads (
+                notification_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                read_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (notification_id, user_id),
+                FOREIGN KEY (notification_id) REFERENCES notifications(id) ON DELETE CASCADE,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            )
+        """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS currency_settings (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                usd_bdt_rate REAL NOT NULL CHECK (usd_bdt_rate > 0),
+                updated_by TEXT NOT NULL,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
 
@@ -71,6 +100,8 @@ def verify_csrf():
     ):
         abort(400)
 
+    return True
+
 
 def login_required(view):
     @wraps(view)
@@ -83,7 +114,37 @@ def login_required(view):
     return wrapped
 
 
-# ---------------- SHARED TEMPLATE ----------------
+def is_admin_user():
+    # Configure ADMIN_USERNAME in Render for an existing, trusted account.
+    admin_username = os.environ.get("ADMIN_USERNAME", "").strip()
+    current_username = session.get("username", "")
+    return bool(admin_username and current_username and
+                hmac.compare_digest(current_username.casefold(), admin_username.casefold()))
+
+
+def admin_required(view):
+    @wraps(view)
+    @login_required
+    def wrapped(*args, **kwargs):
+        if not is_admin_user():
+            abort(403)
+        return view(*args, **kwargs)
+    return wrapped
+
+
+def unread_notification_count(user_id):
+    with get_db() as db:
+        row = db.execute("""
+            SELECT COUNT(*) AS total
+            FROM notifications n
+            LEFT JOIN notification_reads r
+              ON r.notification_id = n.id AND r.user_id = ?
+            WHERE r.notification_id IS NULL
+        """, (user_id,)).fetchone()
+    return row["total"] if row else 0
+
+
+# ---------------- SHARED DESIGN ----------------
 
 BASE_TEMPLATE = r"""
 <!DOCTYPE html>
@@ -130,6 +191,55 @@ a { color: #55eaff; }
 
 .nav a:hover { background: rgba(85,234,255,.18); }
 
+.topbar {
+    width: min(1100px, 100%);
+    margin: 0 auto 8px;
+    display: flex;
+    justify-content: flex-end;
+    align-items: center;
+    min-height: 46px;
+}
+.notification-bell {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 44px;
+    height: 44px;
+    border-radius: 50%;
+    color: white;
+    text-decoration: none;
+    background: rgba(255,255,255,.10);
+    border: 1px solid rgba(255,255,255,.16);
+    font-size: 23px;
+}
+.notification-bell:hover { background: rgba(85,234,255,.18); }
+.notification-count {
+    position: absolute;
+    top: -4px;
+    right: -4px;
+    min-width: 19px;
+    height: 19px;
+    padding: 0 5px;
+    border-radius: 20px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #ff4057;
+    color: white;
+    font-size: 11px;
+    font-weight: bold;
+}
+.notification-item {
+    padding: 16px;
+    margin: 14px 0;
+    border-radius: 14px;
+    background: rgba(255,255,255,.06);
+    border: 1px solid rgba(255,255,255,.12);
+}
+.notification-item h3 { margin-top: 0; color: #55eaff; }
+.notification-meta { color: #aebbd6; font-size: 12px; }
+
 .wrap {
     width: min(760px, 100%);
     margin: 0 auto;
@@ -152,7 +262,9 @@ h1, h2 {
 
 h1 { font-size: clamp(26px, 5vw, 38px); }
 p { line-height: 1.7; }
+
 form { display: grid; gap: 14px; }
+
 label { font-size: 14px; color: #d4def4; }
 
 input, textarea {
@@ -295,10 +407,23 @@ footer {
 </head>
 
 <body>
+{% if username %}
+<div class="topbar">
+    <a class="notification-bell" href="{{ url_for('notifications') }}" aria-label="Notifications" title="Notifications">
+        🔔
+        {% if unread_count > 0 %}<span class="notification-count">{{ unread_count if unread_count < 100 else '99+' }}</span>{% endif %}
+    </a>
+</div>
+{% endif %}
 <nav class="nav">
     {% if username %}
         <a href="{{ url_for('home') }}">Home</a>
         <a href="{{ url_for('dashboard') }}">Dashboard</a>
+        <a href="{{ url_for('currency_converter') }}">USD Converter</a>
+        {% if is_admin %}
+            <a href="{{ url_for('admin_notifications') }}">Admin Notices</a>
+            <a href="{{ url_for('admin_currency_rate') }}">Set USD Rate</a>
+        {% endif %}
         <a href="{{ url_for('logout') }}">Logout</a>
     {% else %}
         <a href="{{ url_for('login') }}">Login</a>
@@ -329,23 +454,30 @@ footer {
 """
 
 
+# Render page content first, then insert it into the shared template.
 def page(title, content, **context):
+    token = csrf_token()
+
     rendered_content = render_template_string(
         content,
-        csrf_token=csrf_token(),
+        csrf_token=token,
         username=session.get("username"),
         **context
     )
 
+    user_id = session.get("user_id")
+    unread_count = unread_notification_count(user_id) if user_id else 0
     return render_template_string(
         BASE_TEMPLATE,
         title=title,
         content=rendered_content,
-        username=session.get("username")
+        username=session.get("username"),
+        is_admin=is_admin_user(),
+        unread_count=unread_count
     )
 
 
-# ---------------- HOME PAGE ----------------
+# ---------------- HOME: LOGIN REQUIRED ----------------
 
 @app.route("/", methods=["GET", "POST"])
 @login_required
@@ -410,17 +542,11 @@ def home():
 
     content = """
     <div class="hero">
-        <img class="logo" src="/static/logo.png"
-             alt="MD Rifat Sheikh"
+        <img class="logo" src="/static/logo.png" alt="MD Rifat Sheikh"
              onerror="this.style.display='none'">
 
         <h1>MD Rifat Sheikh</h1>
-
-        <p class="typing">
-            <span id="typed">Content Creator</span>
-            <span class="cursor"> |</span>
-        </p>
-
+        <p class="typing"><span id="typed">Content Creator</span><span class="cursor"> |</span></p>
         <p class="muted">Welcome to my official website ✨</p>
 
         <div class="tile">
@@ -431,48 +557,37 @@ def home():
     </div>
 
     <h2>🌐 My Social Media</h2>
-
     <div class="grid">
-        <a class="button"
-           href="https://www.facebook.com/share/1FwFV17jmB/"
+        <a class="button" href="https://www.facebook.com/share/1FwFV17jmB/"
            target="_blank" rel="noopener noreferrer">Facebook</a>
 
-        <a class="button"
-           href="https://www.instagram.com/happy2538832?vrfl=MWg0YzRsd3lzZ3Fibw=="
+        <a class="button" href="https://www.instagram.com/happy2538832?vrfl=MWg0YzRsd3lzZ3Fibw=="
            target="_blank" rel="noopener noreferrer">Instagram</a>
 
-        <a class="button"
-           href="https://www.youtube.com/"
+        <a class="button" href="https://www.youtube.com/"
            target="_blank" rel="noopener noreferrer">YouTube</a>
 
-        <a class="button"
-           href="https://www.tiktok.com/"
+        <a class="button" href="https://www.tiktok.com/"
            target="_blank" rel="noopener noreferrer">TikTok</a>
 
-        <a class="button"
-           href="https://www.whatsapp.com/"
+        <a class="button" href="https://www.whatsapp.com/"
            target="_blank" rel="noopener noreferrer">WhatsApp</a>
     </div>
 
     <h2>📩 Contact Me</h2>
-
     """ + status + """
-
     <form method="POST" action="/">
-        <input type="hidden" name="csrf_token"
-               value="{{ csrf_token }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
 
         <label for="contact-name">Your name</label>
-        <input id="contact-name" name="name"
-               maxlength="100" required>
+        <input id="contact-name" name="name" maxlength="100" required>
 
         <label for="contact-email">Your email</label>
-        <input id="contact-email" name="email"
-               type="email" maxlength="254" required>
+        <input id="contact-email" name="email" type="email" maxlength="254" required>
 
         <label for="contact-message">Your message</label>
-        <textarea id="contact-message" name="message"
-                  maxlength="5000" rows="5" required></textarea>
+        <textarea id="contact-message" name="message" maxlength="5000"
+                  rows="5" required></textarea>
 
         <button type="submit">Send Message ✉️</button>
     </form>
@@ -484,7 +599,6 @@ def home():
         "Dream Big, Work Hard",
         "MD Rifat Sheikh"
     ];
-
     let wi = 0, ci = 0, deleting = false;
 
     function typeLoop() {
@@ -509,7 +623,6 @@ def home():
 
         setTimeout(typeLoop, delay);
     }
-
     typeLoop();
 
     function updateClock() {
@@ -542,7 +655,7 @@ def home():
     return page("Home", content)
 
 
-# ---------------- SIGN UP ----------------
+# ---------------- SIGN UP: PUBLIC ----------------
 
 @app.route("/signup", methods=["GET", "POST"])
 def signup():
@@ -559,10 +672,7 @@ def signup():
         confirm = request.form.get("confirm_password", "")
 
         if not re.fullmatch(r"[A-Za-z0-9_]{3,30}", username):
-            error = (
-                "Username must be 3–30 characters: "
-                "letters, numbers, or underscore."
-            )
+            error = "Username must be 3–30 characters: letters, numbers, or underscore."
         elif len(password) < 10 or len(password) > 128:
             error = "Password must be 10–128 characters long."
         elif password != confirm:
@@ -575,11 +685,9 @@ def signup():
             try:
                 with get_db() as db:
                     db.execute(
-                        "INSERT INTO users (username, password_hash) "
-                        "VALUES (?, ?)",
+                        "INSERT INTO users (username, password_hash) VALUES (?, ?)",
                         (username, password_hash)
                     )
-
                 return redirect(url_for("login", created="1"))
 
             except sqlite3.IntegrityError:
@@ -592,25 +700,22 @@ def signup():
     content = """
     <h1>Create Account</h1>
     <p class="center muted">Join MD Rifat Sheikh's website.</p>
-
     {% if error %}
         <div class="notice error">{{ error }}</div>
     {% endif %}
 
     <form method="POST" action="/signup">
-        <input type="hidden" name="csrf_token"
-               value="{{ csrf_token }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
 
         <label for="username">Username</label>
-        <input id="username" name="username"
-               autocomplete="username"
+        <input id="username" name="username" autocomplete="username"
                minlength="3" maxlength="30"
                pattern="[A-Za-z0-9_]{3,30}" required>
 
         <label for="password">Password (at least 10 characters)</label>
         <input id="password" name="password" type="password"
-               autocomplete="new-password"
-               minlength="10" maxlength="128" required>
+               autocomplete="new-password" minlength="10"
+               maxlength="128" required>
 
         <label for="confirm_password">Confirm password</label>
         <input id="confirm_password" name="confirm_password"
@@ -620,203 +725,7 @@ def signup():
         <button type="submit">Sign Up</button>
     </form>
 
-    <p class="center">
-        Already registered? <a href="/login">Login</a>
-    </p>
+    <p class="center">Already registered? <a href="/login">Login</a></p>
     """
 
-    return page("Sign Up", content, error=error)
-
-
-# ---------------- LOGIN ----------------
-
-@app.route("/login", methods=["GET", "POST"])
-def login():
-    if "user_id" in session:
-        return redirect(url_for("dashboard"))
-
-    error = ""
-    success = request.args.get("created") == "1"
-
-    next_endpoint = (
-        request.form.get("next")
-        or request.args.get("next")
-        or "dashboard"
-    )
-
-    if next_endpoint not in ("home", "dashboard"):
-        next_endpoint = "dashboard"
-
-    if request.method == "POST":
-        verify_csrf()
-
-        username = request.form.get("username", "").strip()
-        password = request.form.get("password", "")
-
-        try:
-            with get_db() as db:
-                user = db.execute(
-                    "SELECT id, username, password_hash FROM users "
-                    "WHERE username = ? COLLATE NOCASE",
-                    (username,)
-                ).fetchone()
-
-            if user and check_password_hash(
-                user["password_hash"], password
-            ):
-                session.clear()
-                session["user_id"] = user["id"]
-                session["username"] = user["username"]
-                session["csrf_token"] = secrets.token_urlsafe(32)
-
-                return redirect(url_for(next_endpoint))
-
-            error = "Incorrect username or password."
-
-        except Exception:
-            app.logger.exception("Login failed")
-            error = "Login is temporarily unavailable. Please try again."
-
-    content = """
-    <h1>Login</h1>
-    <p class="center muted">
-        Sign in with your username and password.
-    </p>
-
-    {% if success %}
-        <div class="notice success">
-            Account created. You can log in now.
-        </div>
-    {% endif %}
-
-    {% if error %}
-        <div class="notice error">{{ error }}</div>
-    {% endif %}
-
-    <form method="POST" action="/login">
-        <input type="hidden" name="csrf_token"
-               value="{{ csrf_token }}">
-        <input type="hidden" name="next"
-               value="{{ next_endpoint }}">
-
-        <label for="username">Username</label>
-        <input id="username" name="username"
-               autocomplete="username"
-               maxlength="30" required>
-
-        <label for="password">Password</label>
-        <input id="password" name="password"
-               type="password" autocomplete="current-password"
-               maxlength="128" required>
-
-        <button type="submit">Login 🔐</button>
-    </form>
-
-    <p class="center">
-        Don't have an account? <a href="/signup">Sign Up</a>
-    </p>
-    """
-
-    return page(
-        "Login",
-        content,
-        error=error,
-        success=success,
-        next_endpoint=next_endpoint
-    )
-
-
-
-# ---------------- PRIVATE DASHBOARD ----------------
-
-@app.route("/dashboard")
-@login_required
-def dashboard():
-    with get_db() as db:
-        user = db.execute(
-            "SELECT username, created_at FROM users WHERE id = ?",
-            (session["user_id"],)
-        ).fetchone()
-
-    if user is None:
-        session.clear()
-        return redirect(url_for("login"))
-
-    content = """
-    <h1>Welcome, {{ account['username'] }}! 🎉</h1>
-    <p class="center muted">You are successfully logged in.</p>
-
-    <div class="grid">
-        <div class="tile">
-            <h2>👤 Account</h2>
-            <p>Username: <strong>{{ account['username'] }}</strong></p>
-        </div>
-        <div class="tile">
-            <h2>🔐 Security</h2>
-            <p>Your password is stored as a secure hash, not as plain text.</p>
-        </div>
-    </div>
-
-    <p class="center" style="margin-top:25px">
-        <a class="button" href="/">Visit Home Page</a>
-    </p>
-
-    <form method="POST" action="/logout" style="margin-top:20px">
-        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <button type="submit">Logout</button>
-    </form>
-    """
-
-    return page("Dashboard", content, account=user)
-
-
-# ---------------- LOGOUT ----------------
-
-@app.route("/logout", methods=["GET", "POST"])
-def logout():
-    if "user_id" not in session:
-        return redirect(url_for("login"))
-
-    if request.method == "GET":
-        content = """
-        <h1>Logout</h1>
-        <p class="center">Are you sure you want to log out?</p>
-
-        <form method="POST" action="/logout">
-            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-            <button type="submit">Confirm Logout</button>
-        </form>
-        """
-        return page("Logout", content)
-
-    verify_csrf()
-    session.clear()
-    return redirect(url_for("login"))
-
-
-# ---------------- ERROR HANDLERS ----------------
-
-@app.errorhandler(400)
-def bad_request(error):
-    return page(
-        "Request Error",
-        '<h1>Request Error</h1>'
-        '<p class="center">Your form expired or was invalid. '
-        '<a href="/login">Please log in and try again.</a></p>'
-    ), 400
-
-
-@app.errorhandler(404)
-def not_found(error):
-    return page(
-        "Not Found",
-        '<h1>Page Not Found</h1>'
-        '<p class="center"><a href="/">Return Home</a></p>'
-    ), 404
-
-
-if __name__ == "__main__":
-    port = int(os.environ.get("PORT", "10000"))
-    app.run(host="0.0.0.0", port=port)
-    
-
+    return page("Sign Up", content, error
