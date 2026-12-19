@@ -728,4 +728,4 @@ def signup():
     <p class="center">Already registered? <a href="/login">Login</a></p>
     """
 
-    return page("Sign Up", content, error
+    return page("Sign Up", content, error=error)
